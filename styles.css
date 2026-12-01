@@ -1842,6 +1842,51 @@ body.dark-mode .accounts-total-pill {
     background-color: rgba(239, 68, 68, 0.1);
 }
 
+.action-btn-default {
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    border: 1px solid var(--border-color);
+    background-color: var(--card-bg);
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.8rem;
+    transition: var(--transition);
+}
+
+.action-btn-default:hover {
+    background-color: rgba(245, 158, 11, 0.12);
+    color: #F59E0B;
+}
+
+.action-btn-default.is-default {
+    color: #F59E0B;
+    border-color: rgba(245, 158, 11, 0.4);
+    background-color: rgba(245, 158, 11, 0.12);
+}
+
+.account-default-badge {
+    display: inline-block;
+    font-size: 0.65rem;
+    text-transform: uppercase;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(16, 185, 129, 0.14);
+    color: #10B981;
+    margin-left: 5px;
+}
+
+.account-bank-sub {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    margin-top: 1px;
+}
+
 /* 5. Accounts Settings List */
 .accounts-settings-list {
     display: flex;

@@ -72,18 +72,19 @@ const DEFAULT_CATEGORIES = {
     ]
 };
 
-// Default Accounts Seed
+// Default Accounts Seed (used only in-memory when offline/uninitialized and cloud is empty)
 const DEFAULT_ACCOUNTS = [
-    { id: 'acc_sbi', name: 'SBI Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#1A56DB', isDefault: false, order: 1 },
-    { id: 'acc_canara', name: 'Canara Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#0284C7', isDefault: false, order: 2 },
-    { id: 'acc_cash', name: 'Cash', type: 'cash', initialBalance: 0, icon: 'fa-money-bill-wave', color: '#10B981', isDefault: true, order: 3 },
-    { id: 'acc_upi', name: 'UPI', type: 'upi', initialBalance: 0, icon: 'fa-mobile-screen', color: '#06B6D4', isDefault: false, order: 4 },
-    { id: 'acc_credit', name: 'Credit Card', type: 'credit', initialBalance: 0, icon: 'fa-credit-card', color: '#EC4899', isDefault: false, order: 5 },
-    { id: 'acc_wallet', name: 'Wallet', type: 'wallet', initialBalance: 0, icon: 'fa-wallet', color: '#F59E0B', isDefault: false, order: 6 }
+    { id: 'acc_sbi', name: 'SBI Bank', bankName: 'State Bank of India', type: 'bank', initialBalance: 0, currentBalance: 0, icon: 'fa-building-columns', color: '#1A56DB', isDefault: false, order: 1 },
+    { id: 'acc_canara', name: 'Canara Bank', bankName: 'Canara Bank', type: 'bank', initialBalance: 0, currentBalance: 0, icon: 'fa-building-columns', color: '#0284C7', isDefault: false, order: 2 },
+    { id: 'acc_cash', name: 'Cash', bankName: 'Cash', type: 'cash', initialBalance: 0, currentBalance: 0, icon: 'fa-money-bill-wave', color: '#10B981', isDefault: true, order: 3 },
+    { id: 'acc_upi', name: 'UPI', bankName: 'UPI', type: 'upi', initialBalance: 0, currentBalance: 0, icon: 'fa-mobile-screen', color: '#06B6D4', isDefault: false, order: 4 },
+    { id: 'acc_credit', name: 'Credit Card', bankName: 'Credit Card', type: 'credit', initialBalance: 0, currentBalance: 0, icon: 'fa-credit-card', color: '#EC4899', isDefault: false, order: 5 },
+    { id: 'acc_wallet', name: 'Wallet', bankName: 'Wallet', type: 'wallet', initialBalance: 0, currentBalance: 0, icon: 'fa-wallet', color: '#F59E0B', isDefault: false, order: 6 }
 ];
 
 let categories = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
 let accounts = JSON.parse(JSON.stringify(DEFAULT_ACCOUNTS));
+let hasCloudAccountsSynced = false;
 
 // Active modal selection state
 let selectedModalColor = '#10B981';
@@ -169,9 +170,9 @@ document.addEventListener('DOMContentLoaded', () => {
         historyMonthFilter.value = `${yyyy}-${mm}`;
     }
 
-    // Load V2 Custom Categories & Accounts
+    // Load cached Categories & Accounts (offline cache only; Google Sheets is authoritative when online)
     loadCategories();
-    loadAccounts();
+    const hasCachedAccounts = loadAccounts();
     updateAccountOptions();
     updateCategoryOptions();
     renderDashboardAccounts();
@@ -186,11 +187,11 @@ document.addEventListener('DOMContentLoaded', () => {
     setupMonthlyReport();
     initDashboardMonthPicker();
 
-    // 1. Immediately show cached data if available (zero-latency load on mobile PWA)
+    // 1. Immediately show cached data if available (zero-latency offline/initial view)
     const hasCachedData = loadCachedTransactions();
 
-    // 2. Fetch fresh transactions from Google Sheets in background
-    fetchTransactions(!hasCachedData);
+    // 2. Fetch authoritative transactions & accounts from Google Sheets
+    fetchTransactions(!(hasCachedData && hasCachedAccounts));
 });
 
 // --- NAVIGATION ---
@@ -333,6 +334,11 @@ let keypadPickerTarget = 'source'; // 'source' | 'from' | 'to'
 let transferSubMode = 'debited'; // 'debited' | 'credited' | 'self'
 let transferPaymentMode = 'UPI'; // 'UPI' | 'Cash' | 'Bank Transfer'
 
+function getDefaultAccount() {
+    if (!accounts || accounts.length === 0) return null;
+    return accounts.find(a => a.isDefault) || accounts[0];
+}
+
 function initAddView() {
     const today = new Date();
     const yyyy = today.getFullYear();
@@ -342,11 +348,13 @@ function initAddView() {
         addSelectedDate = `${yyyy}-${mm}-${dd}`;
     }
 
+    const defaultAcc = getDefaultAccount();
     if (accounts.length > 0 && (!addSelectedAccount || !accounts.some(a => a.name === addSelectedAccount))) {
-        addSelectedAccount = accounts[0].name;
+        addSelectedAccount = defaultAcc ? defaultAcc.name : accounts[0].name;
     }
-    if (accounts.length > 1 && (!addSelectedToAccount || !accounts.some(a => a.name === addSelectedToAccount))) {
-        addSelectedToAccount = accounts[1].name;
+    if (accounts.length > 1 && (!addSelectedToAccount || !accounts.some(a => a.name === addSelectedToAccount) || addSelectedToAccount === addSelectedAccount)) {
+        const alternate = accounts.find(a => a.name !== addSelectedAccount) || accounts[1];
+        addSelectedToAccount = alternate.name;
     } else if (accounts.length > 0 && !addSelectedToAccount) {
         addSelectedToAccount = accounts[0].name;
     }
@@ -993,7 +1001,7 @@ async function submitKeypadTransaction() {
         navigateTo('dashboard');
     } catch (err) {
         debugLog('Keypad transaction save error', err);
-        showToast('❌ Failed to save transaction.');
+        showToast(err && err.message ? err.message : '❌ Failed to save transaction.');
     } finally {
         if (confirmBtn) {
             confirmBtn.disabled = false;
@@ -1157,17 +1165,22 @@ function saveTransactionsToCache() {
     }
 }
 
-function loadCachedTransactions() {
+function invalidateStaleScriptCacheIfNeeded() {
     try {
         const cachedUrl = localStorage.getItem('ripple_cached_script_url');
         if (cachedUrl && cachedUrl !== SCRIPT_URL) {
-            // Script URL changed: invalidate old cached transactions
             localStorage.removeItem(CACHE_TRANSACTIONS_KEY);
-            localStorage.setItem('ripple_cached_script_url', SCRIPT_URL);
-            transactions = [];
-            return false;
+            localStorage.removeItem(CACHE_ACCOUNTS_KEY);
         }
         localStorage.setItem('ripple_cached_script_url', SCRIPT_URL);
+    } catch (e) {
+        console.warn('[RIPPLE] Failed checking cached script URL:', e);
+    }
+}
+
+function loadCachedTransactions() {
+    try {
+        invalidateStaleScriptCacheIfNeeded();
 
         const cached = localStorage.getItem(CACHE_TRANSACTIONS_KEY);
         if (cached) {
@@ -1219,9 +1232,99 @@ function setupMobileLifecycle() {
 
 // --- DATA FETCHING & SAVING ---
 
+function validateScriptConfig() {
+    if (!SCRIPT_URL || SCRIPT_URL === 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL_HERE') {
+        throw new Error('⚠️ API not configured. Set your Google Apps Script URL.');
+    }
+    if (!SCRIPT_URL.endsWith('/exec')) {
+        throw new Error('⚠️ Invalid API URL. Must end with /exec');
+    }
+}
+
+async function postToAppsScript(payload) {
+    validateScriptConfig();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error('❌ No internet connection. Changes were not saved to Google Sheets.');
+    }
+
+    const response = await fetch(SCRIPT_URL, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: {
+            'Content-Type': 'text/plain;charset=utf-8'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+        if (response.status === 403 || response.status === 401) {
+            throw new Error('❌ Permission denied. Redeploy your Apps Script with "Anyone" access.');
+        }
+        throw new Error(`HTTP ${response.status}: ${response.statusText || 'Request failed'}`);
+    }
+
+    const rawText = await response.text();
+    let data = null;
+    try {
+        data = JSON.parse(rawText);
+    } catch (parseErr) {
+        throw new Error('❌ Invalid response from Google Apps Script. Check Web App deployment permissions ("Anyone").');
+    }
+
+    if (!data || data.status === 'error') {
+        throw new Error((data && data.message) ? data.message : 'Server returned an error.');
+    }
+
+    return data;
+}
+
+function normalizeAccountRecord(acc, index = 0) {
+    const openingBal = parseAmount(acc.initialBalance ?? acc.OpeningBalance ?? 0);
+    const hasCurrent = acc.currentBalance !== undefined && acc.currentBalance !== null && acc.currentBalance !== '';
+    return {
+        id: String(acc.id || acc.AccountID || ('acc_' + (index + 1))).trim(),
+        name: String(acc.name || acc.AccountName || '').trim(),
+        bankName: String(acc.bankName || acc.BankName || '').trim(),
+        type: String(acc.type || acc.AccountType || 'bank').trim().toLowerCase(),
+        initialBalance: openingBal,
+        currentBalance: hasCurrent ? parseAmount(acc.currentBalance ?? acc.CurrentBalance) : openingBal,
+        icon: String(acc.icon || acc.Icon || 'fa-building-columns').trim(),
+        color: String(acc.color || acc.Color || '#4F46E5').trim(),
+        order: Number(acc.order ?? acc.DisplayOrder) || (index + 1),
+        isDefault: acc.isDefault === true || String(acc.isDefault ?? acc.IsDefault ?? '').trim().toLowerCase() === 'true'
+    };
+}
+
+function applyCloudAccounts(cloudAccounts, forceDefaultSelection = false) {
+    const normalized = (cloudAccounts || [])
+        .map((a, idx) => normalizeAccountRecord(a, idx))
+        .filter(a => a.name);
+
+    normalized.sort((a, b) => (a.order || 999) - (b.order || 999));
+
+    accounts = normalized;
+    hasCloudAccountsSynced = true;
+    saveAccounts();
+
+    // Keep selected add/transfer accounts valid and aligned with default account
+    const defaultAcc = getDefaultAccount();
+    if (forceDefaultSelection || !addSelectedAccount || !accounts.some(a => a.name === addSelectedAccount)) {
+        addSelectedAccount = defaultAcc ? defaultAcc.name : (accounts[0]?.name || 'Cash');
+    }
+    if (!addSelectedToAccount || !accounts.some(a => a.name === addSelectedToAccount) || addSelectedToAccount === addSelectedAccount) {
+        const alt = accounts.find(a => a.name !== addSelectedAccount) || accounts[0];
+        addSelectedToAccount = alt ? alt.name : '';
+    }
+
+    updateAccountOptions();
+    updateKeypadAccountPill();
+    updateTransferAccountsUI();
+    renderAccountsManagement();
+}
+
 async function fetchTransactions(showLoading = true) {
     if (showLoading) showLoader();
-    debugLog('Fetching transactions', { url: SCRIPT_URL });
+    debugLog('Fetching transactions & accounts', { url: SCRIPT_URL });
 
     try {
         if (!SCRIPT_URL || SCRIPT_URL === 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL_HERE') {
@@ -1241,7 +1344,7 @@ async function fetchTransactions(showLoading = true) {
             return;
         }
 
-        const response = await fetch(SCRIPT_URL);
+        const response = await fetch(SCRIPT_URL, { cache: 'no-store' });
         lastFetchTimestamp = Date.now();
         debugLog('GET response status', response.status);
 
@@ -1271,6 +1374,19 @@ async function fetchTransactions(showLoading = true) {
             sortTransactions();
             saveTransactionsToCache();
 
+            // Sync Accounts from Google Sheets (authoritative cloud database)
+            if (Array.isArray(data.accounts)) {
+                if (data.accounts.length > 0) {
+                    const isFirstCloudSync = !hasCloudAccountsSynced;
+                    applyCloudAccounts(data.accounts, isFirstCloudSync);
+                    debugLog('Accounts synced from cloud', accounts.length);
+                } else if (accounts.length > 0 && navigator.onLine !== false) {
+                    // Brand new empty Accounts sheet: seed once with initial accounts
+                    debugLog('Cloud Accounts sheet is empty; seeding initial accounts...');
+                    await saveAccountsToCloud(accounts, { silent: true });
+                }
+            }
+
             debugLog('Transactions synced', transactions.length);
 
             updateDashboard();
@@ -1282,8 +1398,8 @@ async function fetchTransactions(showLoading = true) {
         }
     } catch (error) {
         console.error('[RIPPLE] Fetch error:', error);
-        if (transactions.length > 0) {
-            showToast('⚠️ Unable to sync. Showing last available data.');
+        if (transactions.length > 0 || accounts.length > 0) {
+            showToast('⚠️ Unable to sync with Google Sheets. Showing offline cache.');
         } else if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
             showToast('❌ Network error. Check your internet connection.');
         } else if (error.message.includes('403')) {
@@ -1300,56 +1416,42 @@ async function saveTransactionToCloud(transaction) {
     debugLog('Saving transaction', transaction);
     debugLog('POST URL', SCRIPT_URL);
 
-    if (!SCRIPT_URL || SCRIPT_URL === 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL_HERE') {
-        showToast('⚠️ API not configured.');
-        return;
+    // Wait for confirmed Google Sheets save BEFORE updating balances or local state
+    const result = await postToAppsScript(transaction);
+    debugLog('Cloud transaction save confirmed', result);
+
+    if (Array.isArray(result.accounts) && result.accounts.length > 0) {
+        applyCloudAccounts(result.accounts, false);
     }
 
-    const txAmount = parseAmount(transaction.amount);
-    const normalizedDate = formatDateDisplay(transaction.date);
-    const txType = transaction.type || 'Expense';
-    const isTransfer = String(txType).trim().toLowerCase() === 'transfer' || String(transaction.category || '').trim().toLowerCase() === 'transfer';
-    const txAccount = transaction.account || 'Cash';
-    const txToAccount = transaction.toAccount || '';
+    // Re-fetch authoritative cloud state (rowId + transactions + synced balances)
+    try {
+        await fetchTransactions(false);
+    } catch (refreshErr) {
+        // Save itself succeeded; ensure local state includes the confirmed transaction
+        const txAmount = parseAmount(transaction.amount);
+        const normalizedDate = formatDateDisplay(transaction.date);
+        const txType = transaction.type || 'Expense';
+        const isTransfer = String(txType).trim().toLowerCase() === 'transfer' || String(transaction.category || '').trim().toLowerCase() === 'transfer';
+        transactions.unshift({
+            rowId: result.rowId || ('row_' + Date.now()),
+            Date: normalizedDate,
+            Category: isTransfer ? 'Transfer' : transaction.category,
+            Amount: txAmount,
+            Type: txType,
+            Notes: transaction.notes || '',
+            Account: transaction.account || 'Cash',
+            ToAccount: transaction.toAccount || ''
+        });
+        sortTransactions();
+        saveTransactionsToCache();
+        updateDashboard();
+        renderHistoryTable();
+        updateAnalytics();
+    }
 
-    // --- OPTIMISTIC UI UPDATE ---
-    // Always add every transaction as a separate, distinct record
-    transactions.unshift({
-        rowId: 'temp_' + Date.now(),
-        Date: normalizedDate,
-        Category: isTransfer ? 'Transfer' : transaction.category,
-        Amount: txAmount,
-        Type: txType,
-        Notes: transaction.notes || '',
-        Account: txAccount,
-        ToAccount: txToAccount
-    });
-    sortTransactions();
-
-    saveTransactionsToCache();
-    updateDashboard();
-    renderHistoryTable();
-    updateAnalytics();
-    showToast('✅ Transaction saved! Syncing...');
-
-    // Background sync to Google Apps Script
-    fetch(SCRIPT_URL, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: {
-            'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify(transaction)
-    }).then(() => {
-        debugLog('Background save complete. Waiting for Google Sheet to commit row...');
-        // Allow Google Sheets 1200ms to persist row before re-fetching quietly
-        setTimeout(() => {
-            fetchTransactions(false);
-        }, 1200);
-    }).catch(err => {
-        console.error('Background save error:', err);
-        showToast('⚠️ Sync issue, data might not be saved to cloud.');
-    });
+    showToast('✅ Transaction saved & synced!');
+    return result;
 }
 
 // --- CONNECTION TEST TOOL (Developer Use) ---
@@ -1359,14 +1461,15 @@ async function testGoogleSheetsConnection() {
     console.log('URL ends with /exec:', SCRIPT_URL.endsWith('/exec'));
 
     // Test 1: GET request
-    console.log('\n--- Test 1: GET (Fetch transactions) ---');
+    console.log('\n--- Test 1: GET (Fetch transactions & accounts) ---');
     try {
-        const getRes = await fetch(SCRIPT_URL);
+        const getRes = await fetch(SCRIPT_URL, { cache: 'no-store' });
         console.log('GET Status:', getRes.status);
         const getData = await getRes.json();
         console.log('GET Response:', getData);
         console.log('GET Success:', getData.status === 'success');
         console.log('Transactions count:', (getData.data || []).length);
+        console.log('Accounts count:', (getData.accounts || []).length);
     } catch (err) {
         console.error('GET FAILED:', err.message);
     }
@@ -1394,7 +1497,7 @@ async function testGoogleSheetsConnection() {
             const postText = await postRes.text();
             console.log('POST Response:', postText);
         } else {
-            console.log('POST returned opaque response (CORS). Request was likely sent.');
+            console.log('POST returned opaque response (CORS).');
         }
     } catch (err) {
         console.error('POST FAILED:', err.message);
@@ -1411,42 +1514,33 @@ async function deleteTransaction(index) {
     if (!confirm('Are you sure you want to delete this transaction?')) return;
 
     const transaction = transactions[index];
+    if (!transaction) return;
 
-    if (!transaction.rowId) {
-        showToast('⚠️ Cannot delete: No row ID found. Try refreshing the page.');
+    if (!transaction.rowId || String(transaction.rowId).startsWith('temp_')) {
+        showToast('⚠️ Refreshing transaction row ID from Google Sheets...');
+        await fetchTransactions(true);
         return;
     }
-
-    // --- OPTIMISTIC UI UPDATE ---
-    transactions.splice(index, 1);
-    saveTransactionsToCache();
-    updateDashboard();
-    renderHistoryTable();
-    updateAnalytics();
-    showToast('✅ Transaction deleted! Syncing...');
 
     const payload = {
         action: 'delete',
         rowId: transaction.rowId
     };
 
-    // Background sync
-    fetch(SCRIPT_URL, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: {
-            'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify(payload)
-    }).then(() => {
-        debugLog('Background delete complete. Waiting for Google Sheet to commit...');
-        setTimeout(() => {
-            fetchTransactions(false);
-        }, 1200);
-    }).catch(err => {
+    showLoader();
+    try {
+        const result = await postToAppsScript(payload);
+        if (Array.isArray(result.accounts) && result.accounts.length > 0) {
+            applyCloudAccounts(result.accounts, false);
+        }
+        await fetchTransactions(false);
+        showToast('✅ Transaction deleted & synced!');
+    } catch (err) {
         console.error('Delete error:', err);
-        showToast('⚠️ Sync issue, data might not be deleted from cloud.');
-    });
+        showToast('❌ Failed to delete transaction: ' + (err.message || 'Check connection.'));
+    } finally {
+        hideLoader();
+    }
 }
 
 window.deleteTransaction = deleteTransaction;
@@ -1750,7 +1844,10 @@ function filterTransactions() {
 
         let matchesAccount = true;
         if (accountFilter) {
-            matchesAccount = (t.Account === accountFilter) || (t.Type === 'Transfer' && t.ToAccount === accountFilter);
+            const filterLower = accountFilter.toLowerCase();
+            const accLower = String(t.Account || '').trim().toLowerCase();
+            const toAccLower = String(t.ToAccount || '').trim().toLowerCase();
+            matchesAccount = (accLower === filterLower) || (toAccLower === filterLower);
         }
 
         return matchesSearch && matchesMonth && matchesAccount;
@@ -1990,6 +2087,9 @@ function openSettingsSub(subId) {
         renderCategoriesManagement();
     } else if (subId === 'accounts') {
         renderAccountsManagement();
+        if (navigator.onLine !== false && (Date.now() - lastFetchTimestamp > 10000)) {
+            fetchTransactions(false);
+        }
     }
 }
 
@@ -3156,48 +3256,26 @@ function saveCategories() {
 
 function loadAccounts() {
     try {
+        invalidateStaleScriptCacheIfNeeded();
         const cached = localStorage.getItem(CACHE_ACCOUNTS_KEY);
         if (cached) {
-            let parsed = JSON.parse(cached);
+            const parsed = JSON.parse(cached);
             if (Array.isArray(parsed) && parsed.length > 0) {
-                // Ensure SBI Bank and Canara Bank exist for the user
-                const hasSbi = parsed.some(a => a.name.toLowerCase().includes('sbi'));
-                const hasCanara = parsed.some(a => a.name.toLowerCase().includes('canara'));
-                let updated = false;
-
-                if (!hasSbi && !hasCanara) {
-                    const bankIdx = parsed.findIndex(a => a.name === 'Bank Account');
-                    if (bankIdx !== -1) {
-                        parsed[bankIdx] = { id: 'acc_sbi', name: 'SBI Bank', type: 'bank', initialBalance: parsed[bankIdx].initialBalance || 0, icon: 'fa-building-columns', color: '#1A56DB', isDefault: false, order: 1 };
-                        parsed.splice(bankIdx + 1, 0, { id: 'acc_canara', name: 'Canara Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#0284C7', isDefault: false, order: 2 });
-                    } else {
-                        parsed.unshift(
-                            { id: 'acc_sbi', name: 'SBI Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#1A56DB', isDefault: false, order: 1 },
-                            { id: 'acc_canara', name: 'Canara Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#0284C7', isDefault: false, order: 2 }
-                        );
-                    }
-                    updated = true;
-                } else if (!hasCanara) {
-                    parsed.splice(1, 0, { id: 'acc_canara', name: 'Canara Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#0284C7', isDefault: false, order: 2 });
-                    updated = true;
-                } else if (!hasSbi) {
-                    parsed.unshift({ id: 'acc_sbi', name: 'SBI Bank', type: 'bank', initialBalance: 0, icon: 'fa-building-columns', color: '#1A56DB', isDefault: false, order: 1 });
-                    updated = true;
+                accounts = parsed
+                    .map((a, idx) => normalizeAccountRecord(a, idx))
+                    .filter(a => a.name)
+                    .sort((a, b) => (a.order || 999) - (b.order || 999));
+                if (accounts.length > 0) {
+                    return true;
                 }
-
-                accounts = parsed;
-                if (updated) {
-                    saveAccounts();
-                }
-                return;
             }
         }
     } catch (e) {
-        console.warn('[RIPPLE] Failed to load accounts from localStorage:', e);
+        console.warn('[RIPPLE] Failed to load cached accounts from localStorage:', e);
     }
-    // Deep clone defaults
+    // Offline/initial fallback in memory only (never overwrites cloud accounts)
     accounts = JSON.parse(JSON.stringify(DEFAULT_ACCOUNTS));
-    saveAccounts();
+    return false;
 }
 
 function saveAccounts() {
@@ -3208,49 +3286,111 @@ function saveAccounts() {
             updateTransferAccountsUI();
         }
     } catch (e) {
-        console.warn('[RIPPLE] Failed to save accounts to localStorage:', e);
+        console.warn('[RIPPLE] Failed to save accounts cache to localStorage:', e);
     }
 }
 
+async function saveAccountsToCloud(candidateAccounts, options = {}) {
+    const { silent = false, renamedFrom = '', renamedTo = '' } = options;
+    const balances = calculateAccountBalances(candidateAccounts);
+
+    const payloadAccounts = candidateAccounts.map((acc, index) => ({
+        id: acc.id || ('acc_' + (index + 1)),
+        name: String(acc.name || '').trim(),
+        bankName: String(acc.bankName || '').trim(),
+        type: acc.type || 'bank',
+        initialBalance: parseAmount(acc.initialBalance || 0),
+        currentBalance: Math.round((balances[acc.name] ?? parseAmount(acc.initialBalance || 0)) * 100) / 100,
+        icon: acc.icon || 'fa-building-columns',
+        color: acc.color || '#4F46E5',
+        order: Number(acc.order) || (index + 1),
+        isDefault: Boolean(acc.isDefault)
+    }));
+
+    const payload = {
+        action: 'save_accounts',
+        accounts: payloadAccounts
+    };
+    if (renamedFrom && renamedTo && renamedFrom !== renamedTo) {
+        payload.renamedFrom = renamedFrom;
+        payload.renamedTo = renamedTo;
+    }
+
+    const res = await postToAppsScript(payload);
+
+    // Apply renamed account to local transactions cache if applicable
+    if (renamedFrom && renamedTo && renamedFrom !== renamedTo) {
+        const oldLower = renamedFrom.trim().toLowerCase();
+        transactions.forEach(t => {
+            if (String(t.Account || '').trim().toLowerCase() === oldLower) t.Account = renamedTo;
+            if (String(t.ToAccount || '').trim().toLowerCase() === oldLower) t.ToAccount = renamedTo;
+        });
+        saveTransactionsToCache();
+    }
+
+    const authoritativeAccounts = (Array.isArray(res.accounts) && res.accounts.length > 0)
+        ? res.accounts
+        : payloadAccounts;
+
+    applyCloudAccounts(authoritativeAccounts, false);
+    renderDashboardAccounts();
+    renderHistoryTable();
+    updateDashboard();
+
+    if (!silent) {
+        debugLog('Accounts synced to Google Sheets', accounts.length);
+    }
+    return res;
+}
+
 // --- ACCOUNT-WISE BALANCES & DASHBOARD WIDGET ---
-function calculateAccountBalances() {
+function calculateAccountBalances(accountList = accounts) {
     const balances = {};
-    accounts.forEach(acc => {
-        balances[acc.name] = parseAmount(acc.initialBalance || 0);
+    const nameLookup = {};
+
+    (accountList || []).forEach(acc => {
+        const cleanName = String(acc.name || '').trim();
+        if (!cleanName) return;
+        balances[cleanName] = parseAmount(acc.initialBalance || 0);
+        nameLookup[cleanName.toLowerCase()] = cleanName;
     });
+
+    // Backward compatibility: if legacy 'Bank Account' transactions exist without a 'Bank Account' card
+    if (!nameLookup['bank account']) {
+        if (nameLookup['sbi bank']) nameLookup['bank account'] = nameLookup['sbi bank'];
+        else if (nameLookup['sbi']) nameLookup['bank account'] = nameLookup['sbi'];
+    }
 
     transactions.forEach(t => {
         const amt = parseAmount(t.Amount);
         const classification = getTransactionClassification(t);
-        let acc = t.Account || 'Cash';
-        let toAcc = t.ToAccount || '';
-
-        // Backward compatibility: If transaction was labeled 'Bank Account' and SBI Bank exists
-        if (acc === 'Bank Account' && balances['Bank Account'] === undefined && balances['SBI Bank'] !== undefined) {
-            acc = 'SBI Bank';
-        }
-        if (toAcc === 'Bank Account' && balances['Bank Account'] === undefined && balances['SBI Bank'] !== undefined) {
-            toAcc = 'SBI Bank';
-        }
+        const rawAcc = String(t.Account || 'Cash').trim();
+        const rawToAcc = String(t.ToAccount || '').trim();
+        const resolvedAcc = nameLookup[rawAcc.toLowerCase()] || null;
+        const resolvedToAcc = rawToAcc ? (nameLookup[rawToAcc.toLowerCase()] || null) : null;
 
         if (classification === 'Income') {
-            if (toAcc && balances[toAcc] !== undefined) {
-                balances[toAcc] += amt;
-            } else if (balances[acc] !== undefined) {
-                balances[acc] += amt;
+            if (resolvedToAcc && balances[resolvedToAcc] !== undefined) {
+                balances[resolvedToAcc] += amt;
+            } else if (resolvedAcc && balances[resolvedAcc] !== undefined) {
+                balances[resolvedAcc] += amt;
             }
         } else if (classification === 'Expense') {
-            if (balances[acc] !== undefined) {
-                balances[acc] -= amt;
+            if (resolvedAcc && balances[resolvedAcc] !== undefined) {
+                balances[resolvedAcc] -= amt;
             }
         } else if (classification === 'Self') {
-            if (balances[acc] !== undefined) {
-                balances[acc] -= amt;
+            if (resolvedAcc && balances[resolvedAcc] !== undefined) {
+                balances[resolvedAcc] -= amt;
             }
-            if (toAcc && balances[toAcc] !== undefined) {
-                balances[toAcc] += amt;
+            if (resolvedToAcc && balances[resolvedToAcc] !== undefined) {
+                balances[resolvedToAcc] += amt;
             }
         }
+    });
+
+    Object.keys(balances).forEach(key => {
+        balances[key] = Math.round(balances[key] * 100) / 100;
     });
 
     return balances;
@@ -3562,6 +3702,16 @@ function handleCategoryFormSubmit(e) {
 }
 
 // --- ACCOUNT MANAGEMENT (SETTINGS) ---
+function normalizeAccountTypeForSelect(rawType) {
+    const t = String(rawType || 'bank').trim().toLowerCase();
+    if (t === 'bank' || t === 'bank account' || t === 'savings' || t === 'current') return 'bank';
+    if (t === 'cash') return 'cash';
+    if (t === 'upi') return 'upi';
+    if (t === 'credit' || t === 'credit card' || t === 'card') return 'credit';
+    if (t === 'wallet') return 'wallet';
+    return 'other';
+}
+
 function renderAccountsManagement() {
     const listEl = document.getElementById('accounts-management-list');
     if (!listEl) return;
@@ -3573,6 +3723,12 @@ function renderAccountsManagement() {
         const bal = balances[acc.name] || 0;
         const card = document.createElement('div');
         card.className = 'account-settings-card';
+        const bankLabel = acc.bankName && acc.bankName.toLowerCase() !== acc.name.toLowerCase()
+            ? `<div class="account-bank-sub">${escapeHtml(acc.bankName)}</div>`
+            : '';
+        const defaultBadge = acc.isDefault
+            ? `<span class="account-default-badge">Default</span>`
+            : '';
 
         card.innerHTML = `
             <div class="account-card-left">
@@ -3580,20 +3736,26 @@ function renderAccountsManagement() {
                     <i class="fa-solid ${acc.icon || 'fa-building-columns'}"></i>
                 </div>
                 <div>
-                    <div style="font-weight:600; font-size:1rem; color:var(--text-main);">${acc.name}</div>
-                    <span class="account-type-tag">${acc.type || 'account'}</span>
+                    <div style="font-weight:600; font-size:1rem; color:var(--text-main);">${escapeHtml(acc.name)}</div>
+                    ${bankLabel}
+                    <div>
+                        <span class="account-type-tag">${escapeHtml(acc.type || 'account')}</span>${defaultBadge}
+                    </div>
                 </div>
             </div>
             <div style="display:flex; align-items:center;">
                 <div class="account-card-balance-info">
                     <div class="account-current-bal">₹${bal.toLocaleString('en-IN')}</div>
-                    <div class="account-init-bal">Initial: ₹${parseAmount(acc.initialBalance || 0).toLocaleString('en-IN')}</div>
+                    <div class="account-init-bal">Opening: ₹${parseAmount(acc.initialBalance || 0).toLocaleString('en-IN')}</div>
                 </div>
                 <div class="category-actions">
-                    <button type="button" class="action-btn-edit" title="Edit" onclick="openAccountModal('edit', '${acc.id}')">
+                    <button type="button" class="action-btn-default ${acc.isDefault ? 'is-default' : ''}" title="${acc.isDefault ? 'Default Account' : 'Set as Default'}" onclick="setDefaultAccount('${escapeHtml(acc.id)}')">
+                        <i class="fa-solid fa-star"></i>
+                    </button>
+                    <button type="button" class="action-btn-edit" title="Edit" onclick="openAccountModal('edit', '${escapeHtml(acc.id)}')">
                         <i class="fa-solid fa-pen"></i>
                     </button>
-                    <button type="button" class="action-btn-del" title="Delete" onclick="deleteAccount('${acc.id}')">
+                    <button type="button" class="action-btn-del" title="Delete" onclick="deleteAccount('${escapeHtml(acc.id)}')">
                         <i class="fa-solid fa-trash"></i>
                     </button>
                 </div>
@@ -3607,8 +3769,10 @@ function openAccountModal(mode, accId) {
     const modal = document.getElementById('account-modal');
     const titleEl = document.getElementById('account-modal-title');
     const nameInput = document.getElementById('account-name-input');
+    const bankInput = document.getElementById('account-bank-input');
     const typeSelect = document.getElementById('account-type-select');
     const balanceInput = document.getElementById('account-balance-input');
+    const defaultCheckbox = document.getElementById('account-default-checkbox');
     const idInput = document.getElementById('account-edit-id');
     const customColorInput = document.getElementById('account-custom-color');
 
@@ -3618,16 +3782,20 @@ function openAccountModal(mode, accId) {
         titleEl.textContent = 'Edit Account';
         idInput.value = acc.id;
         nameInput.value = acc.name;
-        typeSelect.value = acc.type || 'bank';
+        if (bankInput) bankInput.value = acc.bankName || '';
+        typeSelect.value = normalizeAccountTypeForSelect(acc.type);
         balanceInput.value = parseAmount(acc.initialBalance || 0);
+        if (defaultCheckbox) defaultCheckbox.checked = Boolean(acc.isDefault);
         selectedModalColor = acc.color || '#4F46E5';
         selectedModalIcon = acc.icon || 'fa-building-columns';
     } else {
         titleEl.textContent = 'Add Account';
         idInput.value = '';
         nameInput.value = '';
+        if (bankInput) bankInput.value = '';
         typeSelect.value = 'bank';
         balanceInput.value = '0.00';
+        if (defaultCheckbox) defaultCheckbox.checked = accounts.length === 0;
         selectedModalColor = '#4F46E5';
         selectedModalIcon = 'fa-building-columns';
     }
@@ -3648,6 +3816,7 @@ function closeAccountModal() {
 
 function updateAccountPreview() {
     const nameInput = document.getElementById('account-name-input');
+    const bankInput = document.getElementById('account-bank-input');
     const typeSelect = document.getElementById('account-type-select');
     const previewName = document.getElementById('preview-acc-name');
     const previewType = document.getElementById('preview-acc-type');
@@ -3665,7 +3834,9 @@ function updateAccountPreview() {
             wallet: 'Wallet',
             other: 'Other'
         };
-        previewType.textContent = typeLabels[typeSelect.value] || 'Account';
+        const typeLabel = typeLabels[typeSelect.value] || 'Account';
+        const bankText = bankInput ? bankInput.value.trim() : '';
+        previewType.textContent = bankText ? `${bankText} • ${typeLabel}` : typeLabel;
     }
     if (previewIcon) {
         previewIcon.style.backgroundColor = selectedModalColor;
@@ -3673,12 +3844,15 @@ function updateAccountPreview() {
     }
 }
 
-function handleAccountFormSubmit(e) {
+async function handleAccountFormSubmit(e) {
     e.preventDefault();
     const nameInput = document.getElementById('account-name-input');
+    const bankInput = document.getElementById('account-bank-input');
     const typeSelect = document.getElementById('account-type-select');
     const balanceInput = document.getElementById('account-balance-input');
+    const defaultCheckbox = document.getElementById('account-default-checkbox');
     const idInput = document.getElementById('account-edit-id');
+    const saveBtn = document.getElementById('save-account-btn');
 
     const name = (nameInput.value || '').trim();
     if (!name) {
@@ -3686,8 +3860,10 @@ function handleAccountFormSubmit(e) {
         return;
     }
 
+    const bankName = bankInput ? (bankInput.value || '').trim() : '';
     const type = typeSelect.value || 'bank';
     const initBal = parseAmount(balanceInput.value || 0);
+    const makeDefault = defaultCheckbox ? Boolean(defaultCheckbox.checked) : false;
     const editId = idInput.value;
 
     const isDuplicate = accounts.some(a => a.name.toLowerCase() === name.toLowerCase() && a.id !== editId);
@@ -3696,50 +3872,98 @@ function handleAccountFormSubmit(e) {
         return;
     }
 
-    if (editId) {
-        const acc = accounts.find(a => a.id === editId);
-        if (acc) {
-            const oldName = acc.name;
-            acc.name = name;
-            acc.type = type;
-            acc.initialBalance = initBal;
-            acc.color = selectedModalColor;
-            acc.icon = selectedModalIcon;
+    // Clone accounts for safe atomic cloud update
+    const candidateAccounts = accounts.map(a => ({ ...a }));
+    let renamedFrom = '';
+    let renamedTo = '';
 
-            // If account name changed, update transactions referencing old name
-            if (oldName !== name) {
-                transactions.forEach(t => {
-                    if (t.Account === oldName) t.Account = name;
-                    if (t.ToAccount === oldName) t.ToAccount = name;
-                });
-                saveTransactionsToCache();
-            }
+    if (editId) {
+        const idx = candidateAccounts.findIndex(a => a.id === editId);
+        if (idx === -1) return;
+        const oldName = candidateAccounts[idx].name;
+        if (oldName !== name) {
+            renamedFrom = oldName;
+            renamedTo = name;
         }
-        showToast(`Account "${name}" updated!`);
-    } else {
-        const newAcc = {
-            id: 'acc_' + Date.now(),
+        candidateAccounts[idx] = {
+            ...candidateAccounts[idx],
             name: name,
+            bankName: bankName,
             type: type,
             initialBalance: initBal,
             color: selectedModalColor,
             icon: selectedModalIcon,
-            isDefault: false,
-            order: accounts.length + 1
+            isDefault: makeDefault
         };
-        accounts.push(newAcc);
-        showToast(`Account "${name}" added!`);
+        if (makeDefault) {
+            candidateAccounts.forEach((a, i) => {
+                if (i !== idx) a.isDefault = false;
+            });
+        }
+    } else {
+        if (makeDefault) {
+            candidateAccounts.forEach(a => { a.isDefault = false; });
+        }
+        const newAcc = {
+            id: 'acc_' + Date.now(),
+            name: name,
+            bankName: bankName || name,
+            type: type,
+            initialBalance: initBal,
+            currentBalance: initBal,
+            color: selectedModalColor,
+            icon: selectedModalIcon,
+            isDefault: makeDefault,
+            order: candidateAccounts.length + 1
+        };
+        candidateAccounts.push(newAcc);
     }
 
-    saveAccounts();
-    updateAccountOptions();
-    renderAccountsManagement();
-    renderDashboardAccounts();
-    renderHistoryTable();
-    closeAccountModal();
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving...';
+    }
+
+    try {
+        await saveAccountsToCloud(candidateAccounts, { renamedFrom, renamedTo });
+        closeAccountModal();
+        showToast(editId ? `✅ Account "${name}" updated in Google Sheets!` : `✅ Account "${name}" saved to Google Sheets!`);
+    } catch (err) {
+        console.error('[RIPPLE] Account save error:', err);
+        showToast('❌ Failed to save account: ' + (err.message || 'Check connection.'));
+    } finally {
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'Save Account';
+        }
+    }
 }
 
-function deleteAccount(accId) {
+async function setDefaultAccount(accId) {
+    const target = accounts.find(a => a.id === accId);
+    if (!target || target.isDefault) return;
+
+    const candidateAccounts = accounts.map(a => ({
+        ...a,
+        isDefault: a.id === accId
+    }));
+
+    showLoader();
+    try {
+        await saveAccountsToCloud(candidateAccounts);
+        addSelectedAccount = target.name;
+        updateKeypadAccountPill();
+        updateTransferAccountsUI();
+        showToast(`✅ "${target.name}" set as default account.`);
+    } catch (err) {
+        console.error('[RIPPLE] Set default account error:', err);
+        showToast('❌ Failed to update default account: ' + (err.message || 'Check connection.'));
+    } finally {
+        hideLoader();
+    }
+}
+
+async function deleteAccount(accId) {
     const acc = accounts.find(a => a.id === accId);
     if (!acc) return;
 
@@ -3754,20 +3978,31 @@ function deleteAccount(accId) {
     );
 
     if (inUse) {
-        if (!confirm(`Account "${acc.name}" has transactions linked to it. Deleting will remove it from the account list. Proceed?`)) {
+        if (!confirm(`Account "${acc.name}" has transactions linked to it. Deleting will remove it from Google Sheets Accounts. Existing transactions in Sheet1 will remain untouched. Proceed?`)) {
             return;
         }
     } else {
-        if (!confirm(`Delete account "${acc.name}"?`)) return;
+        if (!confirm(`Delete account "${acc.name}" from Google Sheets?`)) return;
     }
 
-    accounts = accounts.filter(a => a.id !== accId);
-    saveAccounts();
-    updateAccountOptions();
-    renderAccountsManagement();
-    renderDashboardAccounts();
-    renderHistoryTable();
-    showToast(`Account "${acc.name}" deleted.`);
+    const candidateAccounts = accounts
+        .filter(a => a.id !== accId)
+        .map((a, idx) => ({ ...a, order: idx + 1 }));
+
+    if (acc.isDefault && candidateAccounts.length > 0 && !candidateAccounts.some(a => a.isDefault)) {
+        candidateAccounts[0].isDefault = true;
+    }
+
+    showLoader();
+    try {
+        await saveAccountsToCloud(candidateAccounts);
+        showToast(`✅ Account "${acc.name}" deleted from Google Sheets.`);
+    } catch (err) {
+        console.error('[RIPPLE] Delete account error:', err);
+        showToast('❌ Failed to delete account: ' + (err.message || 'Check connection.'));
+    } finally {
+        hideLoader();
+    }
 }
 
 // --- SHARED MODAL HELPERS (PALETTE & ICON GRID) ---
@@ -3832,6 +4067,10 @@ function renderIconGrid(context, activeIcon) {
     }
 
     if (context === 'account') {
+        const bankInput = document.getElementById('account-bank-input');
+        if (bankInput) {
+            bankInput.oninput = () => updateAccountPreview();
+        }
         const typeSelect = document.getElementById('account-type-select');
         if (typeSelect) {
             typeSelect.onchange = () => updateAccountPreview();
@@ -3851,6 +4090,7 @@ window.renderAccountsManagement = renderAccountsManagement;
 window.openAccountModal = openAccountModal;
 window.closeAccountModal = closeAccountModal;
 window.handleAccountFormSubmit = handleAccountFormSubmit;
+window.setDefaultAccount = setDefaultAccount;
 window.deleteAccount = deleteAccount;
 window.filterByAccountAndGoToHistory = filterByAccountAndGoToHistory;
 

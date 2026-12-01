@@ -16,7 +16,8 @@
  * 11. Copy the Web App URL and paste it into app.js `SCRIPT_URL`.
  */
 
-const SHEET_NAME = 'Sheet1'; // Change if your sheet name is different
+const SHEET_NAME = 'Sheet1'; // Transactions sheet
+const ACCOUNTS_SHEET_NAME = 'Accounts'; // Central account database
 
 /**
  * =========================================================================
@@ -63,6 +64,276 @@ function getSheet() {
   return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
 }
 
+function parseSheetAmount(val) {
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  if (val === null || val === undefined || val === '') return 0;
+  const cleaned = String(val).replace(/[^\d.-]/g, '');
+  const num = parseFloat(cleaned);
+  return isNaN(num) ? 0 : num;
+}
+
+function getAccountsSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(ACCOUNTS_SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(ACCOUNTS_SHEET_NAME);
+  const headers = ['AccountID', 'AccountName', 'BankName', 'AccountType', 'OpeningBalance', 'CurrentBalance', 'Icon', 'Color', 'DisplayOrder', 'IsDefault'];
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(headers);
+  } else if (sheet.getLastColumn() < headers.length) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  }
+  return sheet;
+}
+
+function readAccounts() {
+  const sheet = getAccountsSheet();
+  const values = sheet.getDataRange().getValues();
+  if (values.length <= 1) return [];
+  const list = [];
+  for (let i = 1; i < values.length; i++) {
+    const row = values[i];
+    const name = String(row[1] || '').trim();
+    if (!name) continue;
+    const openingBal = parseSheetAmount(row[4]);
+    const hasCurrentBal = row[5] !== '' && row[5] !== null && row[5] !== undefined && !isNaN(parseSheetAmount(row[5]));
+    const currentBal = hasCurrentBal ? parseSheetAmount(row[5]) : openingBal;
+    list.push({
+      id: String(row[0] || ('acc_' + list.length + 1)).trim(),
+      name: name,
+      bankName: String(row[2] || '').trim(),
+      type: String(row[3] || 'bank').trim(),
+      initialBalance: openingBal,
+      currentBalance: currentBal,
+      icon: String(row[6] || 'fa-building-columns').trim(),
+      color: String(row[7] || '#4F46E5').trim(),
+      order: Number(row[8]) || (list.length + 1),
+      isDefault: row[9] === true || String(row[9]).trim().toLowerCase() === 'true'
+    });
+  }
+  list.sort(function(a, b) { return (a.order || 999) - (b.order || 999); });
+  return list;
+}
+
+function classifySheetTransaction(row, accountLookup) {
+  const rawType = String(row[3] || '').trim().toLowerCase();
+  const rawCategory = String(row[1] || '').trim().toLowerCase();
+  const rawNotes = String(row[4] || '').trim().toLowerCase();
+  const fromKey = String(row[5] || '').trim().toLowerCase();
+  const toKey = String(row[6] || '').trim().toLowerCase();
+
+  if (rawType === 'income' && rawCategory !== 'transfer') return 'Income';
+  if (rawType === 'expense' && rawCategory !== 'transfer') return 'Expense';
+
+  if (rawType === 'transfer' || rawCategory === 'transfer') {
+    const isFromOwned = !!accountLookup[fromKey];
+    const isToOwned = !!(toKey && accountLookup[toKey]);
+    if (isFromOwned && isToOwned && fromKey !== toKey) return 'Self';
+    if (rawType === 'income') return 'Income';
+    if (rawType === 'expense') return 'Expense';
+    if (isFromOwned && !isToOwned) return 'Expense';
+    if (!isFromOwned && isToOwned) return 'Income';
+    if (rawNotes.indexOf('debited') !== -1 || rawNotes.indexOf('paid to') !== -1 || rawNotes.indexOf('sent to') !== -1) return 'Expense';
+    if (rawNotes.indexOf('credited') !== -1 || rawNotes.indexOf('received from') !== -1) return 'Income';
+    if (rawNotes.indexOf('self transfer') !== -1 || rawNotes.indexOf('self') !== -1) return 'Self';
+    if (isFromOwned) return 'Expense';
+    if (isToOwned) return 'Income';
+    return 'Expense';
+  }
+
+  return rawType === 'income' ? 'Income' : 'Expense';
+}
+
+function calculateAndSyncAccountBalances() {
+  const accountsSheet = getAccountsSheet();
+  const values = accountsSheet.getDataRange().getValues();
+  if (values.length <= 1) return [];
+
+  const accountsList = [];
+  const accountLookup = {};
+  const rowIndices = [];
+
+  for (let i = 1; i < values.length; i++) {
+    const row = values[i];
+    const name = String(row[1] || '').trim();
+    if (!name) continue;
+    const openingBal = parseSheetAmount(row[4]);
+    const accObj = {
+      id: String(row[0] || ('acc_' + (accountsList.length + 1))).trim(),
+      name: name,
+      bankName: String(row[2] || '').trim(),
+      type: String(row[3] || 'bank').trim(),
+      initialBalance: openingBal,
+      currentBalance: openingBal,
+      icon: String(row[6] || 'fa-building-columns').trim(),
+      color: String(row[7] || '#4F46E5').trim(),
+      order: Number(row[8]) || (accountsList.length + 1),
+      isDefault: row[9] === true || String(row[9]).trim().toLowerCase() === 'true',
+      _sheetRow: i + 1,
+      _storedCurrent: row[5]
+    };
+    accountsList.push(accObj);
+    accountLookup[name.toLowerCase()] = accObj;
+    rowIndices.push(i + 1);
+  }
+
+  if (accountsList.length === 0) return [];
+
+  // Backward compatibility alias for legacy 'Bank Account' transactions
+  if (!accountLookup['bank account']) {
+    if (accountLookup['sbi bank']) accountLookup['bank account'] = accountLookup['sbi bank'];
+    else if (accountLookup['sbi']) accountLookup['bank account'] = accountLookup['sbi'];
+  }
+
+  const txSheet = getSheet();
+  if (txSheet && txSheet.getLastRow() > 1) {
+    const txValues = txSheet.getDataRange().getValues();
+    for (let r = 1; r < txValues.length; r++) {
+      const txRow = txValues[r];
+      const amt = parseSheetAmount(txRow[2]);
+      if (!amt && txRow[2] !== 0) continue;
+
+      const classification = classifySheetTransaction(txRow, accountLookup);
+      const fromKey = String(txRow[5] || 'Cash').trim().toLowerCase();
+      const toKey = String(txRow[6] || '').trim().toLowerCase();
+      const fromAcc = accountLookup[fromKey];
+      const toAcc = toKey ? accountLookup[toKey] : null;
+
+      if (classification === 'Income') {
+        if (toAcc) {
+          toAcc.currentBalance += amt;
+        } else if (fromAcc) {
+          fromAcc.currentBalance += amt;
+        }
+      } else if (classification === 'Expense') {
+        if (fromAcc) {
+          fromAcc.currentBalance -= amt;
+        }
+      } else if (classification === 'Self') {
+        if (fromAcc) {
+          fromAcc.currentBalance -= amt;
+        }
+        if (toAcc) {
+          toAcc.currentBalance += amt;
+        }
+      }
+    }
+  }
+
+  // Round to 2 decimals and sync Column F (CurrentBalance) in Accounts sheet if any cell differs
+  let needsUpdate = false;
+  for (let j = 0; j < accountsList.length; j++) {
+    const a = accountsList[j];
+    a.currentBalance = Math.round(a.currentBalance * 100) / 100;
+    const storedEmpty = a._storedCurrent === '' || a._storedCurrent === null || a._storedCurrent === undefined;
+    if (storedEmpty || Math.abs(parseSheetAmount(a._storedCurrent) - a.currentBalance) > 0.001) {
+      needsUpdate = true;
+    }
+  }
+
+  if (needsUpdate) {
+    accountsList.forEach(function(a) {
+      accountsSheet.getRange(a._sheetRow, 6).setValue(a.currentBalance);
+    });
+  }
+
+  const cleanList = accountsList.map(function(a) {
+    return {
+      id: a.id,
+      name: a.name,
+      bankName: a.bankName,
+      type: a.type,
+      initialBalance: a.initialBalance,
+      currentBalance: a.currentBalance,
+      icon: a.icon,
+      color: a.color,
+      order: a.order,
+      isDefault: a.isDefault
+    };
+  });
+  cleanList.sort(function(a, b) { return (a.order || 999) - (b.order || 999); });
+  return cleanList;
+}
+
+function renameAccountInTransactions(oldName, newName) {
+  const oldTrimmed = String(oldName || '').trim();
+  const newTrimmed = String(newName || '').trim();
+  if (!oldTrimmed || !newTrimmed || oldTrimmed === newTrimmed) return;
+
+  const sheet = getSheet();
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  const lastRow = sheet.getLastRow();
+  const range = sheet.getRange(2, 6, lastRow - 1, 2); // Columns F (Account) and G (ToAccount)
+  const values = range.getValues();
+  let changed = false;
+
+  for (let i = 0; i < values.length; i++) {
+    if (String(values[i][0] || '').trim().toLowerCase() === oldTrimmed.toLowerCase()) {
+      values[i][0] = newTrimmed;
+      changed = true;
+    }
+    if (String(values[i][1] || '').trim().toLowerCase() === oldTrimmed.toLowerCase()) {
+      values[i][1] = newTrimmed;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    range.setValues(values);
+  }
+}
+
+function saveAccounts(requestAccounts, renameInfo) {
+  if (!Array.isArray(requestAccounts)) throw new Error('Accounts list is required');
+
+  if (renameInfo && renameInfo.renamedFrom && renameInfo.renamedTo) {
+    renameAccountInTransactions(renameInfo.renamedFrom, renameInfo.renamedTo);
+  }
+
+  const sheet = getAccountsSheet();
+  const headers = ['AccountID', 'AccountName', 'BankName', 'AccountType', 'OpeningBalance', 'CurrentBalance', 'Icon', 'Color', 'DisplayOrder', 'IsDefault'];
+  const rows = [headers];
+  const seenNames = {};
+  let defaultAssigned = false;
+
+  requestAccounts.forEach(function(a, index) {
+    const accName = String(a.name || '').trim();
+    if (!accName) return;
+    const nameKey = accName.toLowerCase();
+    if (seenNames[nameKey]) return;
+    seenNames[nameKey] = true;
+
+    const openingBal = parseSheetAmount(a.initialBalance);
+    const currentBal = (a.currentBalance !== undefined && a.currentBalance !== null && a.currentBalance !== '')
+      ? parseSheetAmount(a.currentBalance)
+      : openingBal;
+    let isDef = a.isDefault === true || String(a.isDefault).trim().toLowerCase() === 'true';
+    if (isDef && defaultAssigned) {
+      isDef = false;
+    }
+    if (isDef) {
+      defaultAssigned = true;
+    }
+
+    rows.push([
+      String(a.id || ('acc_' + rows.length)).trim(),
+      accName,
+      String(a.bankName || '').trim(),
+      String(a.type || 'bank').trim(),
+      openingBal,
+      currentBal,
+      String(a.icon || 'fa-building-columns').trim(),
+      String(a.color || '#4F46E5').trim(),
+      Number(a.order) || rows.length,
+      isDef
+    ]);
+  });
+
+  sheet.clearContents();
+  sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+  SpreadsheetApp.flush();
+  return calculateAndSyncAccountBalances();
+}
+
 function setupSheet() {
   const sheet = getSheet();
 
@@ -92,13 +363,11 @@ function doGet() {
   setupSheet();
   const sheet = getSheet();
   const data = sheet.getDataRange().getValues();
+  const syncedAccounts = calculateAndSyncAccountBalances();
 
   if (data.length <= 1) {
     return ContentService
-      .createTextOutput(JSON.stringify({
-        status: 'success',
-        data: []
-      }))
+      .createTextOutput(JSON.stringify({ status: 'success', data: [], accounts: syncedAccounts }))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -128,7 +397,8 @@ function doGet() {
   return ContentService
     .createTextOutput(JSON.stringify({
       status: 'success',
-      data: transactions
+      data: transactions,
+      accounts: syncedAccounts
     }))
     .setMimeType(ContentService.MimeType.JSON);
 }
@@ -141,6 +411,21 @@ function doPost(e) {
     Logger.log('doPost received raw: ' + e.postData.contents);
     const requestData = JSON.parse(e.postData.contents);
 
+    // SAVE ACCOUNTS: central account names, bank names, opening balances & calculated current balances in Google Sheets
+    if (requestData.action === 'save_accounts') {
+      const updatedAccounts = saveAccounts(requestData.accounts || [], {
+        renamedFrom: requestData.renamedFrom,
+        renamedTo: requestData.renamedTo
+      });
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'success',
+        message: 'Accounts saved',
+        count: updatedAccounts.length,
+        accounts: updatedAccounts
+      }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     // DELETE
     if (requestData.action === 'delete') {
       const rowId = parseInt(requestData.rowId, 10);
@@ -148,10 +433,13 @@ function doPost(e) {
         throw new Error('Invalid rowId');
       }
       sheet.deleteRow(rowId);
+      SpreadsheetApp.flush();
+      const updatedAccounts = calculateAndSyncAccountBalances();
       return ContentService
         .createTextOutput(JSON.stringify({
           status: 'success',
-          message: 'Deleted'
+          message: 'Deleted',
+          accounts: updatedAccounts
         }))
         .setMimeType(ContentService.MimeType.JSON);
     }
@@ -192,12 +480,17 @@ function doPost(e) {
 
     // Always append every transaction as a separate, distinct record
     sheet.appendRow([txDate, category, amount, type, notes, account, toAccount]);
+    SpreadsheetApp.flush();
+    const newRowId = sheet.getLastRow();
+    const updatedAccounts = calculateAndSyncAccountBalances();
     Logger.log('Appended new transaction row: ' + [txDate, category, amount, type, notes, account, toAccount]);
 
     return ContentService
       .createTextOutput(JSON.stringify({
         status: 'success',
-        message: 'Saved'
+        message: 'Saved',
+        rowId: newRowId,
+        accounts: updatedAccounts
       }))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (error) {
