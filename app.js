@@ -99,7 +99,6 @@ const toast = document.getElementById('toast');
 // Dashboard Elements
 const monthlyIncomeEl = document.getElementById('monthly-income');
 const monthlyExpenseEl = document.getElementById('monthly-expense');
-const monthlySavingsEl = document.getElementById('monthly-savings');
 const recentTransactionsList = document.getElementById('recent-transactions-list');
 const totalNetBalanceEl = document.getElementById('total-net-balance');
 const dashboardAccountsList = document.getElementById('dashboard-accounts-list');
@@ -1627,17 +1626,9 @@ function updateDashboard() {
     // Render Accounts & Total Balance (in Accounts management)
     renderDashboardAccounts();
 
-    // Update UI Summary Bar (Image 2 style: clean comma-separated values, negative sign for balance)
+    // Update UI Summary Bar (Image 2 style: clean comma-separated values)
     if (monthlyIncomeEl) monthlyIncomeEl.textContent = income.toLocaleString('en-IN');
     if (monthlyExpenseEl) monthlyExpenseEl.textContent = expense.toLocaleString('en-IN');
-    if (monthlySavingsEl) {
-        monthlySavingsEl.textContent = `${savings < 0 ? '-' : ''}${Math.abs(savings).toLocaleString('en-IN')}`;
-        if (savings < 0) {
-            monthlySavingsEl.classList.add('negative-balance');
-        } else {
-            monthlySavingsEl.classList.remove('negative-balance');
-        }
-    }
 
     // Recent Transactions Preview (max 3)
     if (recentTransactionsList) {
